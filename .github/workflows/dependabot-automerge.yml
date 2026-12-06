@@ -1,0 +1,84 @@
+name: dependabot-automerge
+
+# Squash-merge Dependabot PRs once CI (python / ts) has passed on them.
+# Only semver-safe updates are merged automatically:
+#   - patch updates (x.y.Z)
+#   - minor updates (x.Y.z) when the major version is >= 1
+# Major updates, and minor updates of 0.x packages (which may break), are left for review.
+#
+# Runs on workflow_run so it needs no repository setting (auto-merge / branch protection):
+# it merges only after a CI run on the PR's current head commit has succeeded.
+
+on:
+  workflow_run:
+    workflows: [python, ts]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-automerge
+  cancel-in-progress: false
+
+jobs:
+  automerge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Merge if update is patch / safe minor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+
+          pr=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$HEAD_BRANCH" --jq '.[0]')
+          if [ -z "$pr" ] || [ "$pr" = "null" ]; then
+            echo "No open PR for $HEAD_BRANCH"; exit 0
+          fi
+          number=$(jq -r .number <<<"$pr")
+          author=$(jq -r .user.login <<<"$pr")
+          sha=$(jq -r .head.sha <<<"$pr")
+          title=$(jq -r .title <<<"$pr")
+
+          if [ "$author" != "dependabot[bot]" ]; then
+            echo "PR #$number is not from Dependabot"; exit 0
+          fi
+          if [ "$sha" != "$HEAD_SHA" ]; then
+            echo "PR #$number has moved on since this CI run"; exit 0
+          fi
+
+          # Every check run on the head commit (other than this job) must have succeeded.
+          bad=$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" \
+            --jq '[.check_runs[] | select(.name != "automerge")
+                   | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not))] | length')
+          if [ "$bad" != "0" ]; then
+            echo "PR #$number has $bad check(s) not yet green"; exit 0
+          fi
+
+          # Title: "Bump <dep> from <old> to <new>[ in <dir>]"
+          re='from v?([0-9]+)\.([0-9]+)\.([0-9]+)[^ ]* to v?([0-9]+)\.([0-9]+)\.([0-9]+)'
+          if [[ ! "$title" =~ $re ]]; then
+            echo "PR #$number: cannot read versions from title, leaving for review"; exit 0
+          fi
+          o_major=${BASH_REMATCH[1]} o_minor=${BASH_REMATCH[2]}
+          n_major=${BASH_REMATCH[4]} n_minor=${BASH_REMATCH[5]}
+
+          if [ "$o_major" != "$n_major" ]; then
+            echo "PR #$number: major update, leaving for review"; exit 0
+          fi
+          if [ "$o_minor" != "$n_minor" ] && [ "$n_major" = "0" ]; then
+            echo "PR #$number: minor update of a 0.x package, leaving for review"; exit 0
+          fi
+
+          echo "Merging PR #$number: $title"
+          gh api -X PUT "repos/$REPO/pulls/$number/merge" \
+            -f merge_method=squash -f sha="$sha" --jq .message
